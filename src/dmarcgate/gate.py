@@ -18,6 +18,7 @@ MAX_SAMPLES = 40
 MAX_VOLUME = 1_000_000_000
 MAX_RUA = 2
 MAX_COUNT = 1_000_000
+TICKET_PREFIX = "SEC-"
 
 
 def _text(value, limit):
@@ -49,8 +50,10 @@ def _address(value, domain):
 
 
 def canonical_report(raw):
-    """Serialize a gate input into the bytes the pipeline compares."""
-    return json.dumps(raw, ensure_ascii=True).encode("ascii")
+    """Serialize a gate input into the canonical, key-order-independent bytes."""
+    return json.dumps(
+        raw, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(raw):
@@ -105,9 +108,9 @@ def parse_record(raw):
     aspf = _text(record["aspf"], 1)
     if adkim not in ALIGNMENTS or aspf not in ALIGNMENTS:
         raise ValueError(ERROR)
-    pct = _int(record["pct"], 0, 100)
+    pct = _int(record["pct"], 1, 100)
     rua = record["rua"]
-    if not isinstance(rua, list) or not 1 <= len(rua) <= 3:
+    if not isinstance(rua, list) or not 1 <= len(rua) <= MAX_RUA:
         raise ValueError(ERROR)
     for item in rua:
         _address(item, domain)
@@ -134,10 +137,10 @@ def parse_record(raw):
 
 
 def check_policy(state):
-    """Check the subdomain policy monotonicity and the percent floor."""
+    """Check that the subdomain policy is not weaker than the main policy."""
     if state.get("state") != "record":
         return state
-    if RANK[state["sp"]] > RANK[state["p"]]:
+    if RANK[state["sp"]] < RANK[state["p"]]:
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "policy"
@@ -174,7 +177,11 @@ def scan_samples(state):
         if disposition not in MODES:
             raise ValueError(ERROR)
         count = _int(item["count"], 1, MAX_COUNT)
-        passed = spf == "pass" and dkim == "pass"
+        # 任一项认证通过即算对齐通过；两项都失败才算失败。
+        passed = spf == "pass" or dkim == "pass"
+        # 主策略为拒绝时，失败样本的处置必须也是拒绝。
+        if not passed and state["p"] == "reject" and disposition != "reject":
+            raise ValueError(ERROR)
         if passed:
             passing += count
         else:
@@ -223,7 +230,7 @@ def review_change(state, policy=DEFAULT_POLICY):
     pct_before = _int(change["pct_before"], 1, 100)
     pct_after = _int(change["pct_after"], 1, 100)
     ticket = _text(change["ticket"], 24)
-    if not ticket.startswith("SEC-") or not ticket[4:].isdigit():
+    if not ticket.startswith(TICKET_PREFIX) or not ticket[len(TICKET_PREFIX):].isdigit():
         raise ValueError(ERROR)
     if change["approved"] is True:
         approved = True
@@ -231,9 +238,19 @@ def review_change(state, policy=DEFAULT_POLICY):
         approved = False
     else:
         raise ValueError(ERROR)
+    # 比例只降不升。
+    if pct_after > pct_before:
+        raise ValueError(ERROR)
+    # 升到拒绝时，目标比例必须满一百。
     if after == "reject" and pct_after != 100:
         raise ValueError(ERROR)
+    # 同一策略只改比例，视为无意义变更。
     if before == after and pct_before != pct_after:
+        raise ValueError(ERROR)
+    # 审批链：严格模式下任何变更都必须审批；宽松模式下比例下降必须带审批。
+    if policy == "strict" and not approved:
+        raise ValueError(ERROR)
+    if policy == "relaxed" and pct_after < pct_before and not approved:
         raise ValueError(ERROR)
     out = dict(state)
     out["change"] = {
@@ -255,7 +272,7 @@ def _refuse(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "domain": "",
         "action": "hold",
         "counts": {"pass": 0, "fail": 0},
